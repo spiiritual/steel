@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spiiritual/steel/internal/llm"
 	"github.com/spiiritual/steel/internal/tool"
 )
 
@@ -302,10 +303,44 @@ func TestSabotagedBuiltinsDontCrash(t *testing.T) {
 	}
 }
 
-// Review finding #3: when the caller's ctx is cancelled the script's timeout
-// must still apply, and a later innocent script must not take the blame.
+// Cancelling the caller's ctx (the user sent a message) backgrounds the
+// script: its result still arrives, and its globals survive.
+func TestInterruptedRunBackgrounds(t *testing.T) {
+	results := make(chan Result, 1)
+	p := New(testTools(), Options{Timeout: 5 * time.Second, Wait: 5 * time.Second,
+		OnJobDone: func(id string, r Result) { results <- r }})
+	defer p.Close()
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel(llm.ErrInterrupted) }()
+	start := time.Now()
+	r, err := p.Run(ctx, `globalThis.kept = 1; await new Promise(r => setTimeout(r, 300)); "done"`)
+	if err != nil || r.Job == "" {
+		t.Fatalf("Run = %+v, %v; want a job", r, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("Run returned after %s, not on cancel", d)
+	}
+	select {
+	case r := <-results:
+		if r.Value != "done" {
+			t.Errorf("job result = %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("job result never arrived")
+	}
+	if r := run(t, p, `kept`); r.Value != "1" {
+		t.Errorf("globals lost: %+v", r)
+	}
+}
+
+// A script whose turn was cancelled (/stop, shutdown) isn't made a job,
+// which would report back later; it still times out, and a later innocent
+// script must not take the blame.
 func TestCancelledRunStillTimesOut(t *testing.T) {
-	p := New(testTools(), Options{Timeout: 300 * time.Millisecond, Wait: 5 * time.Second})
+	jobs := make(chan string, 1)
+	p := New(testTools(), Options{Timeout: 300 * time.Millisecond, Wait: 5 * time.Second,
+		OnJobDone: func(id string, r Result) { jobs <- id }})
 	defer p.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -314,6 +349,11 @@ func TestCancelledRunStillTimesOut(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	time.Sleep(600 * time.Millisecond) // the watcher resets the spinning runtime
+	select {
+	case id := <-jobs:
+		t.Errorf("job %s reported after cancellation", id)
+	default:
+	}
 	if r := run(t, p, `1`); r.Value != "1" || r.Error != "" {
 		t.Errorf("later script = %+v", r)
 	}

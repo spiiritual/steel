@@ -23,6 +23,8 @@ import (
 // Session is one conversation. Messages from the user and from background
 // jobs land in an inbox that is drained into history before every model
 // call, so input that arrives mid-turn reaches the model at its next step.
+// A message from the user doesn't wait for that step: it interrupts the
+// model's reply or running scripts (see Send).
 // One goroutine runs turns while the inbox is non-empty.
 //
 // Lock order: a toolbox may call Hooks.Deliver (which takes s.mu) while
@@ -46,18 +48,21 @@ type Session struct {
 	// isn't loaded, and isn't overwritten. Set before the session is used.
 	keepFile bool
 
-	mu       sync.Mutex
-	history  []llm.Message
-	inbox    []queued      // starts a turn when non-empty
-	notes    []llm.Message // steel's notes for the model; sent with the next turn, never start one
-	running  bool
-	cancel   context.CancelFunc // cancels the running turn
-	loopDone chan struct{}      // closed when the running loop exits
-	gen      int                // bumped by /new; turns from older generations stop writing
-	box      Toolbox
-	evicted  bool // the model's earlier scratchpad is gone; tell it when the next one opens
-	closed   bool
-	lastUsed time.Time
+	mu      sync.Mutex
+	history []llm.Message
+	inbox   []queued      // starts a turn when non-empty
+	notes   []llm.Message // steel's notes for the model; sent with the next turn, never start one
+	running bool
+	cancel  context.CancelFunc // cancels the running turn
+	// interrupt cancels the running step of the turn (a model call and its
+	// tool calls); a message from the user does this.
+	interrupt func()
+	loopDone  chan struct{} // closed when the running loop exits
+	gen       int           // bumped by /new; turns from older generations stop writing
+	box       Toolbox
+	evicted   bool // the model's earlier scratchpad is gone; tell it when the next one opens
+	closed    bool
+	lastUsed  time.Time
 	// approvals are the requests waiting for the user, by ID; each channel
 	// takes one answer.
 	approvals map[string]chan bool
@@ -182,7 +187,15 @@ func (s *Session) Send(text string) {
 		s.save()
 		s.emit(Notice{Text: "Started a new conversation."})
 	default:
-		s.enqueue(llm.Message{Role: llm.RoleUser, Content: text})
+		// The user is talking to the model now, so the model hears it now:
+		// a reply being written is cut off where the user saw it, and
+		// running scripts move to the background with their work kept.
+		s.mu.Lock()
+		s.enqueueLocked(llm.Message{Role: llm.RoleUser, Content: text}, false)
+		if s.interrupt != nil {
+			s.interrupt()
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -488,52 +501,104 @@ func (s *Session) turn(ctx context.Context, gen int) error {
 		// call has its result), and a kill that can't be caught, like a
 		// supervisor's after its stop timeout, then loses at most one step.
 		s.save()
-		req := s.cfg.Model()
-		req.Messages, req.Tools = msgs, defs
-		reply, err := s.cfg.Provider.Stream(ctx, req, func(d string) error {
-			s.emit(TextDelta{Text: d})
-			return nil
-		})
-		// A reply cut off by the token limit is kept: its tool calls still
-		// get results (malformed arguments come back as errors), so history
-		// stays valid and the model can recover.
-		truncated := errors.Is(err, llm.ErrTruncated)
-		if err != nil && !truncated {
-			return err
-		}
-		if reply.Content != "" {
-			s.emit(Reply{Text: reply.Content})
-			s.mu.Lock()
-			s.reply = reply.Content
-			s.mu.Unlock()
-		}
-		if !s.append(gen, reply) {
-			return nil
-		}
-		if len(reply.ToolCalls) == 0 {
-			return err
-		}
-
-		for _, call := range reply.ToolCalls {
-			result := "error: cancelled"
-			if ctx.Err() == nil {
-				args := json.RawMessage(call.Arguments)
-				s.emit(ToolStart{ID: call.ID, Name: call.Name, Args: args})
-				out, err := callTool(ctx, box, call.Name, args)
-				s.emit(ToolEnd{ID: call.ID, Name: call.Name, Result: out, Err: err})
-				result = out
-				if err != nil {
-					result = "error: " + err.Error()
-				}
-			}
-			if !s.append(gen, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, Content: result}) {
-				return nil
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		step, cancel := context.WithCancelCause(ctx)
+		s.mu.Lock()
+		s.interrupt = func() { cancel(llm.ErrInterrupted) }
+		s.mu.Unlock()
+		more, err := s.step(ctx, step, gen, msgs, defs, box)
+		s.mu.Lock()
+		s.interrupt = nil
+		s.mu.Unlock()
+		cancel(nil)
+		if !more {
 			return err
 		}
 	}
+}
+
+// step makes one model call with msgs and runs its tool calls, reporting
+// whether the turn goes on (the model called tools, or the user
+// interrupted it) and, if not, how it ended. The user interrupting cancels
+// step, not ctx.
+func (s *Session) step(ctx, step context.Context, gen int, msgs []llm.Message, defs []llm.ToolDef, box Toolbox) (more bool, err error) {
+	hidden := s.hidden.Load() // a message from the user clears it mid-step
+	var shown strings.Builder
+	req := s.cfg.Model()
+	req.Messages, req.Tools = msgs, defs
+	reply, err := s.cfg.Provider.Stream(step, req, func(d string) error {
+		shown.WriteString(d)
+		s.emit(TextDelta{Text: d})
+		return nil
+	})
+	if err != nil && step.Err() != nil {
+		// Interrupted or stopped mid-reply. Keep what the user already saw,
+		// so the model knows what it said; its tool calls were never
+		// complete.
+		stopped := ctx.Err() != nil
+		if text := shown.String(); text != "" {
+			if !hidden && !stopped { // a stopped reply is the channel's to keep
+				s.emit(Reply{Text: text})
+			}
+			if !s.append(gen, llm.Message{Role: llm.RoleAssistant, Content: text}) {
+				return false, nil
+			}
+			if !stopped { // /stop leaves its own note
+				s.note("Your reply was cut off there because the user sent a message.")
+			}
+		}
+		if stopped {
+			return false, ctx.Err()
+		}
+		return true, nil
+	}
+	// A reply cut off by the token limit is kept: its tool calls still
+	// get results (malformed arguments come back as errors), so history
+	// stays valid and the model can recover.
+	truncated := errors.Is(err, llm.ErrTruncated)
+	if err != nil && !truncated {
+		return false, err
+	}
+	if reply.Content != "" {
+		s.emit(Reply{Text: reply.Content})
+		s.mu.Lock()
+		s.reply = reply.Content
+		s.mu.Unlock()
+	}
+	if !s.append(gen, reply) {
+		return false, nil
+	}
+	if len(reply.ToolCalls) == 0 {
+		return false, err
+	}
+
+	for _, call := range reply.ToolCalls {
+		var result string
+		switch {
+		case ctx.Err() != nil:
+			result = "error: cancelled"
+		case step.Err() != nil:
+			// A toolbox hands off a call interrupted while running (the
+			// scratchpad backgrounds the script), so only calls not yet
+			// started are skipped.
+			result = "error: not run, because the user sent a message first"
+		default:
+			args := json.RawMessage(call.Arguments)
+			s.emit(ToolStart{ID: call.ID, Name: call.Name, Args: args})
+			out, err := callTool(step, box, call.Name, args)
+			s.emit(ToolEnd{ID: call.ID, Name: call.Name, Result: out, Err: err})
+			result = out
+			if err != nil {
+				result = "error: " + err.Error()
+			}
+		}
+		if !s.append(gen, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, Content: result}) {
+			return false, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func callTool(ctx context.Context, box Toolbox, name string, args json.RawMessage) (string, error) {

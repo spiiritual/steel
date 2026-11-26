@@ -12,6 +12,12 @@ import (
 // have incomplete (invalid JSON) arguments.
 var ErrTruncated = errors.New("reply truncated by token limit")
 
+// ErrInterrupted is the cause of a tool call's context when the user sent a
+// message: the call should hand its work off (a script becomes a background
+// job) and return, rather than give up. Any other cancellation means the
+// turn itself ended.
+var ErrInterrupted = errors.New("interrupted: the user sent a message")
+
 // Role identifies the author of a message.
 type Role string
 

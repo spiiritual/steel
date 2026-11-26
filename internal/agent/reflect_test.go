@@ -111,3 +111,35 @@ func TestUserInterruptsReflection(t *testing.T) {
 		t.Errorf("replies shown: %q", got)
 	}
 }
+
+// The user interrupting a reflection mid-reply never sees what it said.
+func TestInterruptedReflectionStaysHidden(t *testing.T) {
+	h := newHarness(t, Config{IdleTimeout: 20 * time.Millisecond, Reflect: reflectPrompt}, func(i int, ctx context.Context, req llm.Request) (llm.Message, error) {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == llm.RoleUser && strings.Contains(last.Content, reflectPrompt) {
+			<-ctx.Done()
+			return llm.Message{}, ctx.Err()
+		}
+		return replies(i, ctx, req)
+	})
+	h.llm.deltas = func(i int) []string {
+		if i == 2 {
+			return []string{"private musing"}
+		}
+		return nil
+	}
+	h.ss.Send("c", "work please")
+	h.waitTurn()
+	waitFor(t, func() bool { return h.requests() == 3 })
+	time.Sleep(20 * time.Millisecond) // let the reflection stream
+	h.ss.Send("c", "are you there?")
+	h.waitTurn()
+	for _, e := range h.eventsSince(0) {
+		if r, ok := e.(Reply); ok && strings.Contains(r.Text, "musing") {
+			t.Errorf("the user saw the reflection: %q", r.Text)
+		}
+		if d, ok := e.(TextDelta); ok && strings.Contains(d.Text, "musing") {
+			t.Errorf("the user saw the reflection streaming: %q", d.Text)
+		}
+	}
+}

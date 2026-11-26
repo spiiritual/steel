@@ -34,6 +34,7 @@ import (
 	"github.com/dop251/goja"
 	"github.com/dop251/goja_nodejs/eventloop"
 
+	"github.com/spiiritual/steel/internal/llm"
 	"github.com/spiiritual/steel/internal/secret"
 	"github.com/spiiritual/steel/internal/tool"
 )
@@ -442,9 +443,12 @@ func (p *Pad) timeoutResult() Result {
 // Run executes code as one script. If it settles within Options.Wait, its
 // result is returned. Otherwise it continues as a background job: the
 // returned Result has Job set and Options.OnJobDone gets the final result.
-// JS failures, timeouts, and resets are reported in Result.Error; the error
-// return is for a closed pad or a cancelled ctx. After ctx is cancelled the
-// script keeps running under its timeout.
+// Cancelling ctx with cause llm.ErrInterrupted (the user sent a message)
+// backgrounds the script at once, the same as reaching Options.Wait: the
+// caller moves on, but the script's work and globals are kept. Any other
+// cancellation (/stop, shutdown) returns ctx's error, and the script runs on
+// unreported under its timeout. JS failures, timeouts, and resets are
+// reported in Result.Error.
 func (p *Pad) Run(ctx context.Context, code string) (Result, error) {
 	src, err := prepare(code)
 	if err != nil {
@@ -550,6 +554,9 @@ func (p *Pad) runOn(ctx context.Context, rt *runtime, src string) (Result, bool,
 	case <-rt.dead:
 		r = resetError(rt)
 	case <-ctx.Done():
+		if errors.Is(context.Cause(ctx), llm.ErrInterrupted) {
+			return p.background(rt, s, done, deadline), true, nil
+		}
 		go p.watch(rt, done, deadline)
 		return Result{}, true, ctx.Err()
 	case <-wait.C:

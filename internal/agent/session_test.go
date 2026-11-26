@@ -21,13 +21,20 @@ type fakeLLM struct {
 	mu      sync.Mutex
 	reqs    []llm.Request
 	respond func(i int, ctx context.Context, req llm.Request) (llm.Message, error)
+	// deltas, if set, is the text request i streams before respond runs.
+	deltas func(i int) []string
 }
 
-func (f *fakeLLM) Stream(ctx context.Context, req llm.Request, _ func(string) error) (llm.Message, error) {
+func (f *fakeLLM) Stream(ctx context.Context, req llm.Request, onDelta func(string) error) (llm.Message, error) {
 	f.mu.Lock()
 	i := len(f.reqs)
 	f.reqs = append(f.reqs, llm.Request{Model: req.Model, Messages: append([]llm.Message(nil), req.Messages...), Tools: req.Tools})
 	f.mu.Unlock()
+	if f.deltas != nil {
+		for _, d := range f.deltas(i) {
+			onDelta(d)
+		}
+	}
 	return f.respond(i, ctx, req)
 }
 
@@ -68,7 +75,7 @@ func (b *fakeBox) Call(ctx context.Context, name string, _ json.RawMessage) (str
 		case <-b.release:
 			return "released", nil
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", context.Cause(ctx)
 		}
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
@@ -184,19 +191,78 @@ func TestTurnRunsToolsUntilFinalAnswer(t *testing.T) {
 	}
 }
 
-func TestMessageSentMidTurnReachesNextModelCall(t *testing.T) {
+// The user writing mid-turn interrupts: the model hears them without
+// waiting for the running tool, and calls not yet started are skipped.
+func TestUserMessageInterruptsRunningTools(t *testing.T) {
+	h := newHarness(t, Config{}, func(i int, _ context.Context, _ llm.Request) (llm.Message, error) {
+		return []llm.Message{calls("block", "echo"), text("ok")}[i], nil
+	})
+	h.ss.Send("c", "first")
+	waitFor(t, func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.boxes) == 1 })
+	time.Sleep(20 * time.Millisecond) // let the tool start blocking
+	h.ss.Send("c", "also this")
+	h.waitTurn() // never released: only the interrupt ends the tool call
+
+	want := "user:first assistant:call(block,echo) tool(c0):error: interrupted: the user sent a message tool(c1):error: not run, because the user sent a message first user:also this"
+	if got := roles(h.llm.req(1).Messages); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// Input that isn't the user, like a finished job, waits for the next step.
+func TestDeliveredInputDoesNotInterrupt(t *testing.T) {
 	h := newHarness(t, Config{}, func(i int, _ context.Context, _ llm.Request) (llm.Message, error) {
 		return []llm.Message{calls("block"), text("ok")}[i], nil
 	})
 	h.ss.Send("c", "first")
 	waitFor(t, func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.boxes) == 1 })
-	h.ss.Send("c", "also this")
+	h.box(0).hooks.Deliver("job done")
 	time.Sleep(20 * time.Millisecond) // let it land in the inbox while the tool blocks
 	close(h.box(0).release)
 	h.waitTurn()
 
-	if got, want := roles(h.llm.req(1).Messages), "user:first assistant:call(block) tool(c0):released user:also this"; got != want {
+	if got, want := roles(h.llm.req(1).Messages), "user:first assistant:call(block) tool(c0):released user:job done"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// Interrupted mid-reply, the model keeps what the user saw and is told why
+// it stopped there.
+func TestUserMessageCutsOffReply(t *testing.T) {
+	streaming := make(chan struct{})
+	h := newHarness(t, Config{}, func(i int, ctx context.Context, _ llm.Request) (llm.Message, error) {
+		if i == 0 {
+			close(streaming)
+			<-ctx.Done()
+			return llm.Message{}, ctx.Err()
+		}
+		return text("ok"), nil
+	})
+	h.llm.deltas = func(i int) []string {
+		if i == 0 {
+			return []string{"Deleting the ", "old files"}
+		}
+		return nil
+	}
+	h.ss.Send("c", "clean up")
+	<-streaming
+	h.ss.Send("c", "wait, not those")
+	if d := h.waitTurn(); d.Err != nil {
+		t.Fatal(d.Err)
+	}
+
+	want := "user:clean up assistant:Deleting the old files user:[steel] Your reply was cut off there because the user sent a message. user:wait, not those"
+	if got := roles(h.llm.req(1).Messages); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	var replies []string
+	for _, e := range h.eventsSince(0) {
+		if r, ok := e.(Reply); ok {
+			replies = append(replies, r.Text)
+		}
+	}
+	if got := strings.Join(replies, " | "); got != "Deleting the old files | ok" {
+		t.Errorf("replies shown: %s", got)
 	}
 }
 
@@ -208,6 +274,36 @@ func TestDeliveredResultStartsTurnWhenIdle(t *testing.T) {
 	h.box(0).hooks.Deliver("[job j1 finished]\n42")
 	h.waitTurn()
 	if got, want := roles(h.llm.req(1).Messages), "user:hi assistant:ok user:[job j1 finished]\n42"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// Stopped mid-reply, the model still learns what the user saw of it.
+func TestStopKeepsShownReply(t *testing.T) {
+	streaming := make(chan struct{})
+	h := newHarness(t, Config{}, func(i int, ctx context.Context, _ llm.Request) (llm.Message, error) {
+		if i == 0 {
+			close(streaming)
+			<-ctx.Done()
+			return llm.Message{}, ctx.Err()
+		}
+		return text("ok"), nil
+	})
+	h.llm.deltas = func(i int) []string {
+		if i == 0 {
+			return []string{"Bridges are ", "old"}
+		}
+		return nil
+	}
+	h.ss.Send("c", "essay please")
+	<-streaming
+	h.ss.Send("c", "/stop")
+	h.waitTurn()
+	h.ss.Send("c", "one sentence")
+	h.waitTurn()
+
+	want := "user:essay please assistant:Bridges are old user:[steel] The user stopped your previous turn. user:one sentence"
+	if got := roles(h.llm.req(1).Messages); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
