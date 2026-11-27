@@ -18,7 +18,7 @@ permissions:
   id-token: write # sign the image with cosign, keyless
 
 jobs:
-  release:
+  binaries:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,17 +43,38 @@ jobs:
               -o "dist/steel-$os-$arch" ./cmd/steel
           done
           cd dist && sha256sum steel-* > checksums.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
 
-      # The image runs the binaries just signed (STEEL_SOURCE=dist), so a
-      # container and `steel update` get the same steel. QEMU runs the
-      # arm64 image's apt and npm steps.
-      #
-      # The desktop layers come from the build cache, so they stay
-      # byte-identical across releases and an update pulls only the layer
-      # with the new binary. image-base.yml refreshes them monthly.
-      # The cache lives in the registry, not GitHub's cache, which drops
-      # entries unused for a week.
-      - uses: docker/setup-qemu-action@v4
+  # Each platform's image is built on its own native runner (no QEMU) and
+  # pushed by digest; publish joins them into one multi-platform image.
+  #
+  # The image runs the binaries just built (STEEL_SOURCE=dist), so a
+  # container and `steel update` get the same steel. The desktop layers
+  # come from the build cache, so they stay byte-identical across releases
+  # and an update pulls only the layer with the new binary. image-base.yml
+  # refreshes them monthly. Each platform has its own cache ref: two
+  # builds writing one ref would each drop the other's layers. The cache
+  # lives in the registry, not GitHub's cache, which drops entries unused
+  # for a week.
+  image:
+    needs: binaries
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -65,16 +86,56 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             STEEL_SOURCE=dist
             VERSION=${{ github.ref_name }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
+          # buildcache is the cache from before the per-arch refs; cache
+          # keys don't depend on the runner, so its layers still match and
+          # the first release on native runners isn't a full download.
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+            type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }},mode=max
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+      - name: Save digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: mkdir digests && echo "$DIGEST" > "digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/
+
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: digests/
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image
+        id: image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$VERSION" -t "$IMAGE:latest" \
+            "$IMAGE@$(cat digests/amd64)" "$IMAGE@$(cat digests/arm64)"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # After the image, so its digest is signed with the binaries.
       - name: Sign
@@ -102,5 +163,6 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }} # no checkout in this job
           VERSION: ${{ github.ref_name }}
         run: gh release create "$VERSION" dist/* --title "$VERSION" --generate-notes

@@ -21,7 +21,9 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 
 FROM scratch AS steel-dist
 ARG TARGETOS TARGETARCH
-COPY dist/steel-${TARGETOS}-${TARGETARCH} /steel
+# --chmod: the release workflow passes dist/ between jobs as an artifact,
+# which doesn't keep the execute bit.
+COPY --chmod=0755 dist/steel-${TARGETOS}-${TARGETARCH} /steel
 
 FROM steel-${STEEL_SOURCE} AS steel
 
