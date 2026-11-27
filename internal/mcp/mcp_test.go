@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	imgpng "image/png"
 	"strings"
 	"testing"
 
@@ -46,6 +49,16 @@ func startServer(t *testing.T, name string) *Client {
 	srv.AddTool(&sdk.Tool{Name: "text-only", InputSchema: json.RawMessage(`{"type":"object"}`), OutputSchema: countSchema},
 		func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "n is 3"}}}, nil
+		})
+
+	srv.AddTool(&sdk.Tool{Name: "screenshot", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			var png bytes.Buffer
+			_ = imgpng.Encode(&png, image.NewRGBA(image.Rect(0, 0, 4, 3)))
+			return &sdk.CallToolResult{Content: []sdk.Content{
+				&sdk.TextContent{Text: "Took a screenshot"},
+				&sdk.ImageContent{MIMEType: "image/png", Data: png.Bytes()},
+			}}, nil
 		})
 
 	ct, st := sdk.NewInMemoryTransports()
@@ -118,6 +131,22 @@ try { await tools.math.fail() } catch (e) { msg = e.message }
 x.sum + y.sum + " " + msg`)
 	if err != nil || r.Value != "10 math.fail: nope" {
 		t.Errorf("result = %+v, err = %v", r, err)
+	}
+}
+
+// An MCP tool's images reach the model with the script's result; the
+// script gets the text.
+func TestMCPImagesAreShown(t *testing.T) {
+	c := startServer(t, "browser")
+	pad := scratchpad.New(tool.NewRegistry(c.Servers()[0].Tools...), scratchpad.Options{})
+	defer pad.Close()
+
+	r, err := pad.Run(context.Background(), `await tools.browser.screenshot()`)
+	if err != nil || r.Value != "Took a screenshot\n[image 1: image/png, shown to you with this script's result]" {
+		t.Errorf("result = %+v, err = %v", r, err)
+	}
+	if len(r.Images) != 1 || r.Images[0].MediaType != "image/png" {
+		t.Errorf("images = %d", len(r.Images))
 	}
 }
 

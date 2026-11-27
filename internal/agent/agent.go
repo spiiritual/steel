@@ -114,10 +114,15 @@ func (ApprovalDone) event()    {}
 func (SecretRequest) event()   {}
 func (SecretDone) event()      {}
 
+// Image is a picture for the model, as channels hand it to Send.
+type Image = llm.Image
+
 // Toolbox is what a session gives the model; in steel, a scratchpad.
 type Toolbox interface {
 	Defs() []llm.ToolDef
-	Call(ctx context.Context, name string, args json.RawMessage) (string, error)
+	// Call runs a tool call, returning its text and any images for the
+	// model to see with it.
+	Call(ctx context.Context, name string, args json.RawMessage) (string, []llm.Image, error)
 	// Stop halts running work and drops background jobs; once it returns no
 	// job result is delivered. It reports whether state was lost doing so.
 	Stop() bool
@@ -133,9 +138,9 @@ type Hooks struct {
 	Session string
 	// Emit reports events such as nested tool calls. Safe for concurrent use.
 	Emit func(Event)
-	// Deliver queues text for the model, e.g. a finished background job.
-	// Safe for concurrent use.
-	Deliver func(text string)
+	// Deliver queues text and images for the model, e.g. a finished
+	// background job. Safe for concurrent use.
+	Deliver func(text string, images []llm.Image)
 	// Approve asks the user whether a tool may do something and waits for
 	// the answer, until ctx ends. Safe for concurrent use.
 	Approve func(ctx context.Context, tool, action string, reasons []string) (bool, error)

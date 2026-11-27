@@ -6,12 +6,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/spiiritual/steel/internal/llm"
@@ -28,6 +30,9 @@ type Client struct {
 	// noUsage is set once the server rejects stream_options, so later
 	// requests go without it.
 	noUsage atomic.Bool
+	// textOnly holds the models the server said can't take images; their
+	// requests carry a note in place of each image.
+	textOnly sync.Map // model name → struct{}
 }
 
 // New returns a client for baseURL (e.g. "http://localhost:11434/v1").
@@ -43,8 +48,9 @@ func New(baseURL, apiKey string) *Client {
 
 type wireMessage struct {
 	Role llm.Role `json:"role"`
-	// Content is null on assistant messages that only carry tool calls.
-	Content    *string        `json:"content"`
+	// Content is a string, parts (text with images), or null on
+	// assistant messages that only carry tool calls.
+	Content    any            `json:"content"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 }
@@ -131,12 +137,61 @@ type chunk struct {
 	Error *apiError  `json:"error"`
 }
 
-func toWire(req llm.Request) chatRequest {
-	msgs := make([]wireMessage, len(req.Messages))
-	for i, m := range req.Messages {
+// contentPart is one part of a message's content: text or an image.
+type contentPart struct {
+	Type     string    `json:"type"` // "text" or "image_url"
+	Text     string    `json:"text,omitempty"`
+	ImageURL *imageURL `json:"image_url,omitempty"`
+}
+
+type imageURL struct {
+	URL string `json:"url"` // a data: URL
+}
+
+// withImages is text followed by images, as content parts.
+func withImages(text string, images []llm.Image) []contentPart {
+	var parts []contentPart
+	if text != "" {
+		parts = append(parts, contentPart{Type: "text", Text: text})
+	}
+	for _, im := range images {
+		url := "data:" + im.MediaType + ";base64," + base64.StdEncoding.EncodeToString(im.Data)
+		parts = append(parts, contentPart{Type: "image_url", ImageURL: &imageURL{URL: url}})
+	}
+	return parts
+}
+
+// noImagesNote stands in for images a model can't take.
+const noImagesNote = "[%d image(s) not shown: this model can't see images]"
+
+func toWire(req llm.Request, textOnly bool) chatRequest {
+	var msgs []wireMessage
+	// Tool messages can't carry images, so a tool result's images follow
+	// the run of tool results in a user message of their own.
+	var pending []contentPart
+	flush := func() {
+		if len(pending) > 0 {
+			msgs = append(msgs, wireMessage{Role: llm.RoleUser, Content: pending})
+			pending = nil
+		}
+	}
+	for _, m := range req.Messages {
+		if m.Role != llm.RoleTool {
+			flush()
+		}
 		w := wireMessage{Role: m.Role, ToolCallID: m.ToolCallID}
-		if m.Content != "" || len(m.ToolCalls) == 0 {
-			w.Content = &m.Content
+		if textOnly && len(m.Images) > 0 {
+			m.Content = strings.TrimSpace(m.Content + "\n" + fmt.Sprintf(noImagesNote, len(m.Images)))
+			m.Images = nil
+		}
+		switch {
+		case len(m.Images) > 0 && m.Role == llm.RoleTool:
+			w.Content = m.Content
+			pending = append(pending, withImages("Images from tool call "+m.ToolCallID+":", m.Images)...)
+		case len(m.Images) > 0:
+			w.Content = withImages(m.Content, m.Images)
+		case m.Content != "" || len(m.ToolCalls) == 0:
+			w.Content = m.Content
 		}
 		for _, tc := range m.ToolCalls {
 			w.ToolCalls = append(w.ToolCalls, wireToolCall{
@@ -145,8 +200,9 @@ func toWire(req llm.Request) chatRequest {
 				Function: wireFunction{Name: tc.Name, Arguments: tc.Arguments},
 			})
 		}
-		msgs[i] = w
+		msgs = append(msgs, w)
 	}
+	flush()
 	var tools []wireTool
 	for _, t := range req.Tools {
 		tools = append(tools, wireTool{
@@ -168,7 +224,8 @@ func toWire(req llm.Request) chatRequest {
 // post sends req, asking for usage unless the server has refused that.
 func (c *Client) post(ctx context.Context, req llm.Request) (*http.Response, error) {
 	for {
-		w := toWire(req)
+		_, textOnly := c.textOnly.Load(req.Model)
+		w := toWire(req, textOnly)
 		withUsage := !c.noUsage.Load()
 		if withUsage {
 			w.StreamOptions = &streamOptions{IncludeUsage: true}
@@ -201,7 +258,18 @@ func (c *Client) post(ctx context.Context, req llm.Request) (*http.Response, err
 			c.noUsage.Store(true)
 			continue
 		}
-		return nil, fmt.Errorf("POST %s: %w", httpReq.URL, statusError(resp.Status, raw))
+		err = fmt.Errorf("POST %s: %w", httpReq.URL, statusError(resp.Status, raw))
+		if !textOnly && resp.StatusCode == http.StatusBadRequest && llm.HasImages(req.Messages) && llm.RejectsImage(raw) {
+			// A model without vision is common among the models this
+			// client serves; one image would otherwise fail every later
+			// request. Anything else about an image is the caller's to fix.
+			if cantSeeImages(raw) {
+				c.textOnly.Store(req.Model, struct{}{})
+				continue
+			}
+			return nil, fmt.Errorf("%w: %w", llm.ErrImageRejected, err)
+		}
+		return nil, err
 	}
 }
 
@@ -303,6 +371,22 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(strin
 		return msg, llm.ErrTruncated
 	}
 	return msg, nil
+}
+
+// cantSeeImages reports whether an error about an image says the model
+// takes no images at all, in the words servers use: OpenAI ("only
+// supported by certain models"), vLLM ("not a multimodal model"),
+// llama.cpp ("not supported ... mmproj"), Ollama and LM Studio ("does not
+// support images"), OpenRouter ("no endpoints found that support image
+// input") and DeepSeek ("unknown variant `image_url`").
+func cantSeeImages(body []byte) bool {
+	b := bytes.ToLower(body)
+	for _, s := range []string{"not support", "unsupported", "only supported", "not a multimodal", "no endpoints found", "unknown variant", "mmproj"} {
+		if bytes.Contains(b, []byte(s)) {
+			return true
+		}
+	}
+	return false
 }
 
 func statusError(status string, raw []byte) error {

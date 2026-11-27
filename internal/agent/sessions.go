@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/spiiritual/steel/internal/llm"
 )
 
 // Sessions maps chat IDs to sessions, creating them on first use and
@@ -45,16 +47,16 @@ func NewSessions(cfg Config, emit func(id string, e Event)) (*Sessions, error) {
 	return ss, nil
 }
 
-// Send routes text from chat id to its session. After Drain or Close it
+// Send routes text, with any images, from chat id to its session. After Drain or Close it
 // does nothing.
-func (ss *Sessions) Send(id, text string) {
+func (ss *Sessions) Send(id, text string, images ...llm.Image) {
 	ss.inputMu.RLock()
 	defer ss.inputMu.RUnlock()
 	if ss.draining {
 		return
 	}
 	if s := ss.get(id); s != nil {
-		s.Send(text)
+		s.Send(text, images...)
 	}
 }
 

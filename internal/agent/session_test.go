@@ -54,7 +54,8 @@ func calls(names ...string) llm.Message {
 	return m
 }
 
-// fakeBox has tools "echo" and "block" (waits for ctx or release).
+// fakeBox has tools "echo", "look" (returns an image) and "block" (waits
+// for ctx or release).
 type fakeBox struct {
 	hooks   Hooks
 	release chan struct{}
@@ -66,19 +67,21 @@ type fakeBox struct {
 
 func (b *fakeBox) Defs() []llm.ToolDef { return []llm.ToolDef{{Name: "echo"}, {Name: "block"}} }
 
-func (b *fakeBox) Call(ctx context.Context, name string, _ json.RawMessage) (string, error) {
+func (b *fakeBox) Call(ctx context.Context, name string, _ json.RawMessage) (string, []llm.Image, error) {
 	switch name {
 	case "echo":
-		return "echoed", nil
+		return "echoed", nil, nil
+	case "look":
+		return "a picture", []llm.Image{{MediaType: "image/png", Data: []byte("PNG")}}, nil
 	case "block":
 		select {
 		case <-b.release:
-			return "released", nil
+			return "released", nil, nil
 		case <-ctx.Done():
-			return "", context.Cause(ctx)
+			return "", nil, context.Cause(ctx)
 		}
 	}
-	return "", fmt.Errorf("unknown tool %q", name)
+	return "", nil, fmt.Errorf("unknown tool %q", name)
 }
 
 func (b *fakeBox) Stop() bool { b.mu.Lock(); b.stops++; b.mu.Unlock(); return false }
@@ -216,7 +219,7 @@ func TestDeliveredInputDoesNotInterrupt(t *testing.T) {
 	})
 	h.ss.Send("c", "first")
 	waitFor(t, func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.boxes) == 1 })
-	h.box(0).hooks.Deliver("job done")
+	h.box(0).hooks.Deliver("job done", nil)
 	time.Sleep(20 * time.Millisecond) // let it land in the inbox while the tool blocks
 	close(h.box(0).release)
 	h.waitTurn()
@@ -266,12 +269,35 @@ func TestUserMessageCutsOffReply(t *testing.T) {
 	}
 }
 
+// Images the user sends, and images a tool returns, reach the model with
+// their messages.
+func TestImagesReachTheModel(t *testing.T) {
+	h := newHarness(t, Config{}, func(i int, _ context.Context, _ llm.Request) (llm.Message, error) {
+		return []llm.Message{calls("look"), text("a cat")}[i], nil
+	})
+	photo := Image{MediaType: "image/jpeg", Data: []byte("JPG")}
+	h.ss.Send("c", "/stop", photo) // a caption is never a command
+	if d := h.waitTurn(); d.Err != nil {
+		t.Fatal(d.Err)
+	}
+	msgs := h.llm.req(1).Messages
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %s", roles(msgs))
+	}
+	if m := msgs[0]; m.Content != "/stop" || len(m.Images) != 1 || m.Images[0].MediaType != "image/jpeg" {
+		t.Errorf("user message = %+v", m)
+	}
+	if m := msgs[2]; m.Role != llm.RoleTool || len(m.Images) != 1 || m.Images[0].MediaType != "image/png" {
+		t.Errorf("tool result = %+v", m)
+	}
+}
+
 func TestDeliveredResultStartsTurnWhenIdle(t *testing.T) {
 	h := newHarness(t, Config{}, func(int, context.Context, llm.Request) (llm.Message, error) { return text("ok"), nil })
 	h.ss.Send("c", "hi")
 	h.waitTurn()
 
-	h.box(0).hooks.Deliver("[job j1 finished]\n42")
+	h.box(0).hooks.Deliver("[job j1 finished]\n42", nil)
 	h.waitTurn()
 	if got, want := roles(h.llm.req(1).Messages), "user:hi assistant:ok user:[job j1 finished]\n42"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)

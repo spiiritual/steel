@@ -2,6 +2,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,29 @@ var ErrTruncated = errors.New("reply truncated by token limit")
 // job) and return, rather than give up. Any other cancellation means the
 // turn itself ended.
 var ErrInterrupted = errors.New("interrupted: the user sent a message")
+
+// ErrImageRejected wraps a provider's refusal of a request over an image in
+// it: one the API couldn't process, or a model that can't take images. The
+// caller can send the request again without that image.
+var ErrImageRejected = errors.New("the model's API rejected an image")
+
+// RejectsImage reports whether an API's error body, for a request that
+// carried images, is about an image. It's a guess from the text, since
+// servers word it differently; a wrong guess costs one more request.
+func RejectsImage(body []byte) bool {
+	b := bytes.ToLower(body)
+	return bytes.Contains(b, []byte("image")) || bytes.Contains(b, []byte("multimodal")) || bytes.Contains(b, []byte("vision"))
+}
+
+// HasImages reports whether any of msgs carries an image.
+func HasImages(msgs []Message) bool {
+	for _, m := range msgs {
+		if len(m.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // Role identifies the author of a message.
 type Role string
@@ -37,6 +61,9 @@ type Message struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// ToolCallID links a RoleTool message to the call it answers.
 	ToolCallID string `json:"tool_call_id,omitempty"`
+	// Images go with the text of a user message (a photo the user sent)
+	// or a tool result (a screenshot the model asked to see).
+	Images []Image `json:"images,omitempty"`
 	// Blocks is an assistant reply exactly as its provider returned it, for
 	// providers that need it sent back unchanged: Anthropic's signed thinking
 	// blocks. It's opaque to everything else, which uses Content and
@@ -45,6 +72,12 @@ type Message struct {
 	// Usage is what a reply cost, when the provider reports it. It isn't
 	// saved with history.
 	Usage *Usage `json:"-"`
+}
+
+// Image is a picture for the model, already sized to send.
+type Image struct {
+	MediaType string `json:"media_type"` // image/png, image/jpeg, image/gif or image/webp
+	Data      []byte `json:"data"`
 }
 
 // Usage counts a request's tokens. Cached is the part of Input the

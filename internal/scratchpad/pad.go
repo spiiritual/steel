@@ -109,6 +109,9 @@ type Result struct {
 	Logs  []string // console.log output, in order
 	Error string   // uncaught exception, syntax error, timeout, or reset; "" on success
 	Job   string   // set when the script is still running as a background job
+	// Images are pictures tools returned (tool.Picture) while the script
+	// ran, for the model to see with this result.
+	Images []llm.Image
 	// Docs documents indexed tools that were refused, since the model had
 	// only seen their index entries, and that no earlier result covered.
 	Docs string
@@ -207,11 +210,28 @@ type runtime struct {
 	version                       int          // the registry's, when last installed; -1 before
 }
 
-// script collects one Run's console output.
+// script collects one Run's console output and pictures.
 type script struct {
-	code string // the source run, which includes the model's code
-	mu   sync.Mutex
-	logs []string
+	code   string // the source run, which includes the model's code
+	mu     sync.Mutex
+	logs   []string
+	images []llm.Image
+}
+
+// attach adds images to the script that called a tool: caller if it is still
+// running, else (like console output) the newest running script. With no
+// script running it is dropped. Loop goroutine only.
+func (rt *runtime) attach(caller *script, images []llm.Image) {
+	target := caller
+	if target == nil || !slices.Contains(rt.scripts, target) {
+		if len(rt.scripts) == 0 {
+			return
+		}
+		target = rt.scripts[len(rt.scripts)-1]
+	}
+	target.mu.Lock()
+	target.images = append(target.images, images...)
+	target.mu.Unlock()
 }
 
 // New returns a Pad exposing reg's tools.
@@ -582,7 +602,7 @@ func (p *Pad) watch(rt *runtime, done <-chan Result, deadline *time.Timer) {
 // reach the model, since the tools documented run from then on.
 func (p *Pad) report(s *script, r Result) Result {
 	s.mu.Lock()
-	r.Logs = s.logs
+	r.Logs, r.Images = s.logs, s.images
 	s.mu.Unlock()
 	r.Docs = p.takeDocs(s.code)
 	return r
@@ -726,8 +746,21 @@ func (p *Pad) installTools(rt *runtime) {
 				return vm.ToValue(promise)
 			}
 			p.observe(CallEvent{Name: name, Args: args})
+			// Which script is calling can't be known, since the tools
+			// object is shared; like console output, it's taken to be the
+			// newest running one. A background job calling meanwhile may
+			// have its picture shown with a newer script's result instead,
+			// which still reaches the model.
+			var caller *script
+			if n := len(rt.scripts); n > 0 {
+				caller = rt.scripts[n-1]
+			}
 			go func() {
 				out, err := p.call(rt.ctx, name, args)
+				pic, isPicture := out.(tool.Picture)
+				if isPicture {
+					out = pic.Note
+				}
 				// Non-string results cross into JS as JSON, so scripts see
 				// plain objects keyed by the json tags.
 				text, isString := out.(string)
@@ -750,6 +783,9 @@ func (p *Pad) installTools(rt *runtime) {
 				}
 				p.observe(CallEvent{Name: name, Args: args, Done: true, Result: text, Err: err})
 				p.onLoop(rt, func(vm *goja.Runtime) {
+					if isPicture && err == nil {
+						rt.attach(caller, pic.Images)
+					}
 					switch {
 					case err != nil:
 						_ = reject(vm.NewGoError(fmt.Errorf("%s: %w", name, err)))

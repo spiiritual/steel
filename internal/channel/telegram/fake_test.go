@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/spiiritual/steel/internal/agent"
 )
 
 const testToken = "123:secret-token"
@@ -29,6 +31,8 @@ type fakeAPI struct {
 	canned   map[string][]cannedResponse
 	nextMsg  int
 	username string
+	files    map[string][]byte // file_id → contents, for getFile and downloads
+	fileGate chan struct{}     // if set, downloads wait until it's closed
 }
 
 type apiCall struct {
@@ -49,6 +53,25 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 }
 
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutPrefix(r.URL.Path, "/file/bot"+testToken+"/files/"); ok {
+		f.mu.Lock()
+		data, found := f.files[id]
+		gate := f.fileGate
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if !found {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write(data)
+		return
+	}
 	method, ok := strings.CutPrefix(r.URL.Path, "/bot"+testToken+"/")
 	if !ok {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -83,6 +106,8 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 	case "getUpdates":
 		result = f.getUpdates(r.Context(), params)
+	case "getFile":
+		result = map[string]any{"file_path": "files/" + fmt.Sprint(params["file_id"])}
 	}
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
 }
@@ -239,14 +264,16 @@ func (s *syncBuffer) String() string {
 
 // fakeSessions records what the bot hands over.
 type fakeSessions struct {
-	mu   sync.Mutex
-	sent []string // "id: text"
-	hook func(id, text string)
+	mu     sync.Mutex
+	sent   []string // "id: text"
+	images []agent.Image
+	hook   func(id, text string)
 }
 
-func (s *fakeSessions) Send(id, text string) {
+func (s *fakeSessions) Send(id, text string, images ...agent.Image) {
 	s.mu.Lock()
 	s.sent = append(s.sent, id+": "+text)
+	s.images = append(s.images, images...)
 	hook := s.hook
 	s.mu.Unlock()
 	if hook != nil {

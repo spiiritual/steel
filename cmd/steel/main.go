@@ -154,7 +154,7 @@ func run() error {
 		return bashcheck.Check(cmd, bashcheck.Options{Dir: cwd, Home: home, Protected: protected, Unprotected: []string{skills.Dir()}})
 	}
 	bot.SetSecrets(store)
-	builtin := []tool.Tool{tool.Bash(cwd, check)}
+	builtin := []tool.Tool{tool.Bash(cwd, check), tool.ViewImage(cwd)}
 	builtin = append(builtin, secret.Tools(store)...)
 	system := systemPrompt(*o.system)
 	var mem memory.Memory
@@ -279,7 +279,7 @@ func newPad(tools *tool.Registry, secrets *secret.Store, toolBudget int, h agent
 			h.Emit(agent.ToolEnd{Name: e.Name, Result: e.Result, Err: e.Err, Nested: true})
 		},
 		OnJobDone: func(id string, r scratchpad.Result) {
-			h.Deliver(fmt.Sprintf("[job %s finished]\n%s", id, r))
+			h.Deliver(fmt.Sprintf("[job %s finished]\n%s", id, r), r.Images)
 		},
 	})
 }

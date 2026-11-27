@@ -44,23 +44,23 @@ func (p *Pad) Defs() []llm.ToolDef {
 }
 
 // Call runs a run_code call from the model.
-func (p *Pad) Call(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+func (p *Pad) Call(ctx context.Context, name string, raw json.RawMessage) (string, []llm.Image, error) {
 	if name != "run_code" {
-		return "", fmt.Errorf("unknown tool %q; use run_code", name)
+		return "", nil, fmt.Errorf("unknown tool %q; use run_code", name)
 	}
 	var args struct {
 		Code  string `json:"code"`
 		Reset bool   `json:"reset"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+		return "", nil, fmt.Errorf("invalid arguments: %w", err)
 	}
 	if args.Reset {
 		p.Reset()
 	}
 	r, err := p.Run(ctx, args.Code)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return r.String(), nil
+	return r.String(), r.Images, nil
 }

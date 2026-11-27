@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/spiiritual/steel/internal/agent"
+	"github.com/spiiritual/steel/internal/picture"
 )
 
 // IDPrefix starts the session ID of every Telegram conversation:
@@ -150,10 +151,14 @@ type Bot struct {
 	// button only while its press can be received.
 	polling atomic.Bool
 
-	mu        sync.Mutex
-	chats     map[place]*chat // renderers; each removes itself once idle
-	waits     map[place]*secretWait
-	logins    map[place]*loginWait
+	mu     sync.Mutex
+	chats  map[place]*chat // renderers; each removes itself once idle
+	waits  map[place]*secretWait
+	logins map[place]*loginWait
+	// queued maps a place to the end of its session input still on the way
+	// (an image downloading, and whatever came after it): closed once that
+	// has been sent. Absent when nothing is.
+	queued    map[place]chan struct{}
 	unknown   map[int64]bool // user IDs already logged as not allowed
 	closing   bool
 	closingCh chan struct{}
@@ -177,6 +182,7 @@ func New(o Options) *Bot {
 		chats:          map[place]*chat{},
 		waits:          map[place]*secretWait{},
 		logins:         map[place]*loginWait{},
+		queued:         map[place]chan struct{}{},
 		unknown:        map[int64]bool{},
 		closingCh:      make(chan struct{}),
 	}
@@ -203,7 +209,7 @@ func (b *Bot) logf(format string, args ...any) {
 
 // sender is the part of *agent.Sessions Run uses.
 type sender interface {
-	Send(id, text string)
+	Send(id, text string, images ...agent.Image)
 	Answer(id, approvalID string, allow bool) bool
 	ProvideSecret(id, requestID, value string) bool
 	CancelSecret(id, requestID string) bool
@@ -326,9 +332,19 @@ func (b *Bot) handle(ss sender, botName string, u update) {
 	if m.service() {
 		return
 	}
+	if fileID := imageFile(m); fileID != "" {
+		if b.awaitingPrivate(p, m) {
+			// Whatever it shows was meant to stay out of the model's sight.
+			b.deletePrivateMessage(p, m, "an image")
+			b.push(p, agent.Notice{Text: "I'm waiting for a value as text, so I deleted that image without showing it to the model. Send the value as a text message."})
+			return
+		}
+		b.toSession(p, true, func() { b.sendImage(ss, p, fileID, m.Caption) })
+		return
+	}
 	if m.Text == "" {
 		if m.Chat.Type == "private" {
-			b.push(p, agent.Notice{Text: "I can only read text messages for now."})
+			b.push(p, agent.Notice{Text: "I can only read text and images for now."})
 		}
 		return
 	}
@@ -381,16 +397,103 @@ func (b *Bot) handle(ss sender, botName string, u update) {
 	case "/stop", "/new":
 		b.stop(ss, p, cmd)
 	case "/reset":
-		ss.Send(sid, cmd)
+		b.toSession(p, false, func() { ss.Send(sid, cmd) })
 	default:
-		b.push(p, userSent{})
-		ss.Send(sid, strings.TrimSpace(cmd+" "+rest))
+		text := strings.TrimSpace(cmd + " " + rest)
+		b.toSession(p, false, func() {
+			b.push(p, userSent{})
+			ss.Send(sid, text)
+		})
 		return
 	}
 	if rest != "" {
-		b.push(p, userSent{})
-		ss.Send(sid, rest)
+		b.toSession(p, false, func() {
+			b.push(p, userSent{})
+			ss.Send(sid, rest)
+		})
 	}
+}
+
+// toSession runs send, which hands input to p's session, after any input
+// to it still on the way, so the model reads messages in the order they
+// were sent. Slow work (slow: an image to download) runs in the
+// background, so the update loop stays free for /stop, buttons and other
+// chats; so does anything queued behind it. Otherwise send runs now.
+func (b *Bot) toSession(p place, slow bool, send func()) {
+	b.mu.Lock()
+	prev := b.queued[p]
+	if prev == nil && !slow {
+		b.mu.Unlock()
+		send()
+		return
+	}
+	if b.closing {
+		b.mu.Unlock()
+		return // sessions are closed before the bot, so it would be ignored
+	}
+	done := make(chan struct{})
+	b.queued[p] = done
+	b.wg.Add(1)
+	b.mu.Unlock()
+	go func() {
+		defer b.wg.Done()
+		if prev != nil {
+			<-prev
+		}
+		send()
+		b.mu.Lock()
+		if b.queued[p] == done {
+			delete(b.queued, p)
+		}
+		b.mu.Unlock()
+		close(done)
+	}()
+}
+
+// awaitingPrivate reports whether p is waiting for a secret or login code
+// from m's sender, or m replies to a secret prompt: the next message there
+// is taken privately, never shown to the model.
+func (b *Bot) awaitingPrivate(p place, m *message) bool {
+	if r := m.ReplyToMessage; r != nil && r.From != nil && r.From.IsBot && strings.HasPrefix(r.Text, secretMarker) {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	w := b.logins[p]
+	return b.waits[p] != nil || w != nil && w.user == m.From.ID
+}
+
+// imageFile is the file ID of the image m carries, or "": the smallest
+// photo size the model gets in full, or an image sent as a file.
+func imageFile(m *message) string {
+	if n := len(m.Photo); n > 0 {
+		for _, s := range m.Photo {
+			if max(s.Width, s.Height) >= picture.MaxEdge {
+				return s.FileID
+			}
+		}
+		return m.Photo[n-1].FileID
+	}
+	if d := m.Document; d != nil && strings.HasPrefix(d.MimeType, "image/") {
+		return d.FileID
+	}
+	return ""
+}
+
+// sendImage downloads an image the user sent and sends it, with its
+// caption, to p's session.
+func (b *Bot) sendImage(ss sender, p place, fileID, caption string) {
+	data, err := b.api.download(b.ctx, fileID)
+	var im agent.Image
+	if err == nil {
+		im, err = picture.Prepare(data)
+	}
+	if err != nil {
+		b.push(p, agent.Notice{Text: "I couldn't read that image: " + err.Error()})
+		return
+	}
+	b.push(p, userSent{})
+	ss.Send(p.sessionID(), caption, im)
 }
 
 // botCommand is an entry in Telegram's command menu.

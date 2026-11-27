@@ -23,6 +23,8 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/spiiritual/steel/internal/llm"
+	"github.com/spiiritual/steel/internal/picture"
 	"github.com/spiiritual/steel/internal/tool"
 )
 
@@ -238,13 +240,16 @@ func adapt(session *sdk.ClientSession, name string, t *sdk.Tool) tool.Tool {
 				// credentials; they reach the model and saved history.
 				return nil, redactURLs(err)
 			}
-			text := contentText(res.Content)
+			text, images := content(res.Content)
 			if res.IsError {
 				return nil, errors.New(cmp.Or(text, "the tool reported an error"))
 			}
 			if !structured {
-				if text == "" && res.StructuredContent != nil {
+				if text == "" && res.StructuredContent != nil && len(images) == 0 {
 					return plainJSON(res.StructuredContent)
+				}
+				if len(images) > 0 {
+					return tool.Picture{Note: text, Images: images}, nil
 				}
 				return text, nil
 			}
@@ -304,16 +309,22 @@ func plainJSON(v any) (any, error) {
 	return out, err
 }
 
-// contentText flattens MCP content into text. Non-text content becomes a
-// short placeholder.
-func contentText(content []sdk.Content) string {
+// content flattens MCP content into text, and the images the model can
+// see. Other content becomes a short placeholder.
+func content(content []sdk.Content) (string, []llm.Image) {
 	var parts []string
+	var images []llm.Image
 	for _, c := range content {
 		switch c := c.(type) {
 		case *sdk.TextContent:
 			parts = append(parts, c.Text)
 		case *sdk.ImageContent:
-			parts = append(parts, fmt.Sprintf("[image: %s, %d bytes]", c.MIMEType, len(c.Data)))
+			if im, err := picture.Prepare(c.Data); err == nil {
+				images = append(images, im)
+				parts = append(parts, fmt.Sprintf("[image %d: %s, shown to you with this script's result]", len(images), c.MIMEType))
+			} else {
+				parts = append(parts, fmt.Sprintf("[image: %s, %d bytes, can't be shown: %v]", c.MIMEType, len(c.Data), err))
+			}
 		case *sdk.AudioContent:
 			parts = append(parts, fmt.Sprintf("[audio: %s, %d bytes]", c.MIMEType, len(c.Data)))
 		case *sdk.ResourceLink:
@@ -326,7 +337,7 @@ func contentText(content []sdk.Content) string {
 			}
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), images
 }
 
 // Server is a connected server.

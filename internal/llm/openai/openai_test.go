@@ -315,3 +315,91 @@ func TestNoToolCallsSendsToolsWithChoiceNone(t *testing.T) {
 		t.Errorf("tool_choice sent without NoToolCalls: %s", got["tool_choice"])
 	}
 }
+
+// A user's images go in their message; a tool's images, which tool
+// messages can't carry, follow the tool results in a user message.
+func TestImagesAreSent(t *testing.T) {
+	var got struct {
+		Messages []struct {
+			Role       string          `json:"role"`
+			Content    json.RawMessage `json:"content"`
+			ToolCallID string          `json:"tool_call_id"`
+		} `json:"messages"`
+	}
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		sse(`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)(w, r)
+	})
+	png := llm.Image{MediaType: "image/png", Data: []byte("PNG")}
+	req := llm.Request{Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "what's this?", Images: []llm.Image{png}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "a", Name: "run_code", Arguments: `{}`}, {ID: "b", Name: "run_code", Arguments: `{}`}}},
+		{Role: llm.RoleTool, ToolCallID: "a", Content: "shot", Images: []llm.Image{png}},
+		{Role: llm.RoleTool, ToolCallID: "b", Content: "plain"},
+		{Role: llm.RoleUser, Content: "thanks"},
+	}}
+	if _, err := stream(t, h, req); err != nil {
+		t.Fatal(err)
+	}
+	var roles []string
+	for _, m := range got.Messages {
+		roles = append(roles, m.Role+":"+m.ToolCallID)
+	}
+	if g, w := strings.Join(roles, " "), "user: assistant: tool:a tool:b user: user:"; g != w {
+		t.Fatalf("messages = %s, want %s", g, w)
+	}
+	url := `{"type":"image_url","image_url":{"url":"data:image/png;base64,UE5H"}}`
+	if g, w := string(got.Messages[0].Content), `[{"type":"text","text":"what's this?"},`+url+`]`; g != w {
+		t.Errorf("user content = %s\nwant %s", g, w)
+	}
+	if g := string(got.Messages[2].Content); g != `"shot"` {
+		t.Errorf("tool content = %s", g)
+	}
+	if g, w := string(got.Messages[4].Content), `[{"type":"text","text":"Images from tool call a:"},`+url+`]`; g != w {
+		t.Errorf("tool images = %s\nwant %s", g, w)
+	}
+}
+
+// A model the server says can't take images gets a note in their place,
+// at once and from then on, rather than failing every request.
+func TestModelWithoutVisionGetsNotes(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(raw))
+		if strings.Contains(string(raw), "image_url") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}}`)
+			return
+		}
+		sse(`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)(w, r)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	req := llm.Request{Model: "text-model", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "what's this?", Images: []llm.Image{{MediaType: "image/png", Data: []byte("PNG")}}},
+	}}
+	for range 2 {
+		if _, err := c.Stream(context.Background(), req, func(string) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(bodies) != 3 { // refused once, then notes every time
+		t.Fatalf("%d requests, want 3", len(bodies))
+	}
+	if !strings.Contains(bodies[2], `"what's this?\n[1 image(s) not shown: this model can't see images]"`) {
+		t.Errorf("request = %s", bodies[2])
+	}
+}
+
+// Any other refusal over an image is the caller's to handle.
+func TestRejectedImageIsReported(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"Invalid image data"}}`)
+	})
+	req := llm.Request{Messages: []llm.Message{{Role: llm.RoleUser, Images: []llm.Image{{MediaType: "image/png", Data: []byte("x")}}}}}
+	if _, err := stream(t, h, req); !errors.Is(err, llm.ErrImageRejected) {
+		t.Errorf("err = %v, want ErrImageRejected", err)
+	}
+}

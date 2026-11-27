@@ -160,9 +160,14 @@ func started(history []llm.Message) bool {
 	return slices.ContainsFunc(history, func(m llm.Message) bool { return m.Role != llm.RoleSystem })
 }
 
-// Send handles text from the user: a command, or a message for the model.
-func (s *Session) Send(text string) {
-	switch strings.TrimSpace(text) {
+// Send handles text from the user: a command, or a message for the model,
+// with any images they sent with it.
+func (s *Session) Send(text string, images ...llm.Image) {
+	command := strings.TrimSpace(text)
+	if len(images) > 0 {
+		command = "" // a photo's caption is never a command
+	}
+	switch command {
 	case "/stop":
 		if s.stop() {
 			s.note("The user stopped you. Running scripts and background jobs were cancelled and the scratchpad was reset; globals from earlier run_code calls are gone.")
@@ -191,7 +196,7 @@ func (s *Session) Send(text string) {
 		// a reply being written is cut off where the user saw it, and
 		// running scripts move to the background with their work kept.
 		s.mu.Lock()
-		s.enqueueLocked(llm.Message{Role: llm.RoleUser, Content: text}, false)
+		s.enqueueLocked(llm.Message{Role: llm.RoleUser, Content: text, Images: images}, false)
 		if s.interrupt != nil {
 			s.interrupt()
 		}
@@ -370,9 +375,10 @@ func (s *Session) answerSecret(id string, a secretAnswer) bool {
 	return true
 }
 
-// deliver queues text from a toolbox (e.g. a finished job) for the model.
-func (s *Session) deliver(text string) {
-	s.enqueue(llm.Message{Role: llm.RoleUser, Content: text})
+// deliver queues text and images from a toolbox (e.g. a finished job) for
+// the model.
+func (s *Session) deliver(text string, images []llm.Image) {
+	s.enqueue(llm.Message{Role: llm.RoleUser, Content: text, Images: images})
 }
 
 // note queues a message from steel for the model's next turn without
@@ -524,7 +530,7 @@ func (s *Session) step(ctx, step context.Context, gen int, msgs []llm.Message, d
 	hidden := s.hidden.Load() // a message from the user clears it mid-step
 	var shown strings.Builder
 	req := s.cfg.Model()
-	req.Messages, req.Tools = msgs, defs
+	req.Messages, req.Tools = boundImages(msgs), defs
 	reply, err := s.cfg.Provider.Stream(step, req, func(d string) error {
 		shown.WriteString(d)
 		s.emit(TextDelta{Text: d})
@@ -554,6 +560,12 @@ func (s *Session) step(ctx, step context.Context, gen int, msgs []llm.Message, d
 	// A reply cut off by the token limit is kept: its tool calls still
 	// get results (malformed arguments come back as errors), so history
 	// stays valid and the model can recover.
+	if errors.Is(err, llm.ErrImageRejected) && shown.Len() == 0 && s.dropRejectedImages(gen, err) {
+		if !hidden {
+			s.emit(Notice{Text: "The model couldn't take an image, so I left it out: " + firstLine(err.Error(), 300)})
+		}
+		return true, nil // again, without it
+	}
 	truncated := errors.Is(err, llm.ErrTruncated)
 	if err != nil && !truncated {
 		return false, err
@@ -572,26 +584,27 @@ func (s *Session) step(ctx, step context.Context, gen int, msgs []llm.Message, d
 	}
 
 	for _, call := range reply.ToolCalls {
-		var result string
+		var result llm.Message
 		switch {
 		case ctx.Err() != nil:
-			result = "error: cancelled"
+			result.Content = "error: cancelled"
 		case step.Err() != nil:
 			// A toolbox hands off a call interrupted while running (the
 			// scratchpad backgrounds the script), so only calls not yet
 			// started are skipped.
-			result = "error: not run, because the user sent a message first"
+			result.Content = "error: not run, because the user sent a message first"
 		default:
 			args := json.RawMessage(call.Arguments)
 			s.emit(ToolStart{ID: call.ID, Name: call.Name, Args: args})
-			out, err := callTool(step, box, call.Name, args)
+			out, images, err := callTool(step, box, call.Name, args)
 			s.emit(ToolEnd{ID: call.ID, Name: call.Name, Result: out, Err: err})
-			result = out
+			result = llm.Message{Content: out, Images: images}
 			if err != nil {
-				result = "error: " + err.Error()
+				result.Content = "error: " + err.Error()
 			}
 		}
-		if !s.append(gen, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, Content: result}) {
+		result.Role, result.ToolCallID = llm.RoleTool, call.ID
+		if !s.append(gen, result) {
 			return false, nil
 		}
 	}
@@ -601,9 +614,9 @@ func (s *Session) step(ctx, step context.Context, gen int, msgs []llm.Message, d
 	return true, nil
 }
 
-func callTool(ctx context.Context, box Toolbox, name string, args json.RawMessage) (string, error) {
+func callTool(ctx context.Context, box Toolbox, name string, args json.RawMessage) (string, []llm.Image, error) {
 	if box == nil {
-		return "", errors.New("no tools available")
+		return "", nil, errors.New("no tools available")
 	}
 	return box.Call(ctx, name, args)
 }
@@ -786,8 +799,9 @@ func (s *Session) path() string {
 // historyVersion is the format version of saved history files; bump it,
 // and migrate in load, when the format changes. 2 added messages' blocks
 // (signed thinking), which version 1 files simply lack; the bump keeps an
-// older steel from rewriting a file without them.
-const historyVersion = 2
+// older steel from rewriting a file without them. 3 added messages'
+// images, likewise.
+const historyVersion = 3
 
 // load reads saved history, replacing its system prompt with the current one.
 func (s *Session) load() []llm.Message {

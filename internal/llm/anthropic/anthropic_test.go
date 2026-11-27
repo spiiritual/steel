@@ -530,3 +530,55 @@ func TestEffortFallsToSupportedLevel(t *testing.T) {
 		}
 	}
 }
+
+// Images go before the text of a user message, and inside a tool result.
+func TestImagesAreSent(t *testing.T) {
+	var got struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	srv := httptest.NewServer(messages(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		sse(w, `{"type":"message_start","message":{"usage":{"input_tokens":1}}}`, `{"type":"message_stop"}`)
+	}))
+	defer srv.Close()
+	c, err := New(Options{BaseURL: srv.URL, APIKey: "key", HTTP: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	png := llm.Image{MediaType: "image/png", Data: []byte("PNG")}
+	req := llm.Request{Model: "m", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "what's this?", Images: []llm.Image{png}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "t1", Name: "run_code", Arguments: `{}`}}},
+		{Role: llm.RoleTool, ToolCallID: "t1", Content: "shot", Images: []llm.Image{png}},
+	}}
+	if _, err := c.Stream(context.Background(), req, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	img := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"UE5H"}}`
+	if g, w := string(got.Messages[0].Content), `[`+img+`,{"type":"text","text":"what's this?"}]`; g != w {
+		t.Errorf("user content = %s\nwant %s", g, w)
+	}
+	if g, w := string(got.Messages[2].Content), `[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"shot"},`+img+`]}]`; g != w {
+		t.Errorf("tool result = %s\nwant %s", g, w)
+	}
+}
+
+// A refusal over an image is reported as such, so the session can go on
+// without it.
+func TestRejectedImageIsReported(t *testing.T) {
+	srv := httptest.NewServer(messages(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0.image.source.base64.data: Could not process image"}}`)
+	}))
+	defer srv.Close()
+	c, err := New(Options{BaseURL: srv.URL, APIKey: "key", HTTP: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := llm.Request{Model: "m", Messages: []llm.Message{{Role: llm.RoleUser, Images: []llm.Image{{MediaType: "image/png", Data: []byte("x")}}}}}
+	if _, err := c.Stream(context.Background(), req, func(string) error { return nil }); !errors.Is(err, llm.ErrImageRejected) {
+		t.Errorf("err = %v, want ErrImageRejected", err)
+	}
+}

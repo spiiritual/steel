@@ -25,6 +25,9 @@ func testTools() *tool.Registry {
 				return nil, ctx.Err()
 			}
 		}},
+		tool.Tool{Name: "t.picture", Run: func(context.Context, json.RawMessage) (any, error) {
+			return tool.Picture{Note: "attached", Images: []llm.Image{{MediaType: "image/png", Data: []byte("PNG")}}}, nil
+		}},
 		tool.Tool{Name: "t.stat", Run: func(context.Context, json.RawMessage) (any, error) {
 			return struct {
 				Size  int      `json:"size"`
@@ -52,6 +55,24 @@ func run(t *testing.T, p *Pad, code string) Result {
 		t.Fatalf("Run(%q): %v", code, err)
 	}
 	return r
+}
+
+// A picture a tool returns goes with the script's result, not into the
+// script: code sees only the note.
+func TestPictureGoesWithResult(t *testing.T) {
+	p := New(testTools(), Options{})
+	defer p.Close()
+
+	r := run(t, p, `const a = await tools.t.picture(); const b = await tools.t.picture(); return typeof a + " " + b`)
+	if r.Error != "" || r.Value != "string attached" {
+		t.Errorf("result = %+v", r)
+	}
+	if len(r.Images) != 2 || r.Images[0].MediaType != "image/png" {
+		t.Errorf("images = %+v", r.Images)
+	}
+	if r := run(t, p, `1`); len(r.Images) != 0 {
+		t.Errorf("a later script got %d images", len(r.Images))
+	}
 }
 
 func TestStatePersistsAcrossScripts(t *testing.T) {
@@ -373,7 +394,7 @@ func TestCatalogAndIndexedDescription(t *testing.T) {
 	defer p.Close()
 
 	desc := p.Defs()[0].Description
-	if !strings.Contains(desc, "tools.t:\n  t.echo\n  t.fail\n  t.sleep\n  t.stat") || !strings.Contains(desc, "tools.$catalog") {
+	if !strings.Contains(desc, "tools.t:\n  t.echo\n  t.fail\n  t.sleep\n  t.picture\n  t.stat") || !strings.Contains(desc, "tools.$catalog") {
 		t.Errorf("description lacks index or catalog hint:\n%s", desc)
 	}
 	if r := run(t, p, `tools.$catalog.filter(t => /echo|stat/.test(t.name)).map(t => t.name).join(",")`); r.Value != "t.echo,t.stat" {

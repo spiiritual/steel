@@ -1,9 +1,13 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"slices"
 	"strings"
 	"testing"
@@ -635,5 +639,113 @@ func TestApproval(t *testing.T) {
 	}
 	if _, ok := edit["reply_markup"]; ok {
 		t.Error("buttons kept after the outcome")
+	}
+}
+
+// A photo reaches the session with its caption, at the size that fits the
+// model; a file that isn't an image gets a notice instead.
+func TestPhotoReachesSession(t *testing.T) {
+	f := newFakeAPI(t)
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 1600, 1200)), nil); err != nil {
+		t.Fatal(err)
+	}
+	f.files = map[string][]byte{"big": jpg.Bytes(), "pdf": []byte("%PDF-1.7")}
+	b, _, _ := testBot(t, f, 42)
+	ss := &fakeSessions{}
+	photo := textUpdate(5, 42, 42, "")
+	m := photo["message"].(map[string]any)
+	m["caption"] = "what is this?"
+	m["photo"] = []map[string]any{
+		{"file_id": "small", "width": 320, "height": 240},
+		{"file_id": "big", "width": 1600, "height": 1200},
+		{"file_id": "huge", "width": 2560, "height": 1920},
+	}
+	doc := textUpdate(6, 42, 42, "")
+	doc["message"].(map[string]any)["document"] = map[string]any{"file_id": "pdf", "mime_type": "image/png"}
+	f.add(photo, doc)
+	start(t, b, ss)
+
+	eventually(t, "both handled", func() bool { return lastOffset(f) == 7 })
+	eventually(t, "notice sent", func() bool { return len(f.texts("sendMessage")) > 0 })
+	if want := []string{"telegram:42: what is this?"}; !slices.Equal(ss.got(), want) {
+		t.Errorf("handed %q, want %q", ss.got(), want)
+	}
+	ss.mu.Lock()
+	images := ss.images
+	ss.mu.Unlock()
+	if len(images) != 1 || images[0].MediaType != "image/jpeg" {
+		t.Fatalf("images = %d", len(images))
+	}
+	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(images[0].Data)); err != nil || cfg.Width != 1568 {
+		t.Errorf("image is %+v, %v; want 1568 wide", cfg, err)
+	}
+	if got := f.texts("sendMessage"); !strings.Contains(got[len(got)-1], "couldn't read that image") {
+		t.Errorf("notice = %q", got)
+	}
+}
+
+// photoUpdate is a photo message with a caption.
+func photoUpdate(id, from, chat int64, fileID, caption string) map[string]any {
+	u := textUpdate(id, from, chat, "")
+	m := u["message"].(map[string]any)
+	m["caption"] = caption
+	m["photo"] = []map[string]any{{"file_id": fileID, "width": 64, "height": 48}}
+	return u
+}
+
+func smallPNG(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 64, 48))); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// A slow download holds up only what the user sent after the photo, in the
+// same chat: /stop still gets through at once, and the model reads the
+// photo and the next message in the order they were sent.
+func TestImageDownloadDoesNotBlockUpdates(t *testing.T) {
+	f := newFakeAPI(t)
+	f.files = map[string][]byte{"pic": smallPNG(t)}
+	f.fileGate = make(chan struct{})
+	b, _, _ := testBot(t, f, 42)
+	ss := &fakeSessions{}
+	f.add(photoUpdate(1, 42, 42, "pic", "look"), textUpdate(2, 42, 42, "and then"), textUpdate(3, 42, 42, "/stop"))
+	start(t, b, ss)
+
+	eventually(t, "/stop handled", func() bool { return slices.Contains(ss.got(), "telegram:42: /stop") })
+	if got := ss.got(); len(got) != 1 {
+		t.Errorf("before the download, sessions got %q", got)
+	}
+	close(f.fileGate)
+	want := []string{"telegram:42: /stop", "telegram:42: look", "telegram:42: and then"}
+	eventually(t, "photo and message", func() bool { return len(ss.got()) == 3 })
+	if got := ss.got(); !slices.Equal(got, want) {
+		t.Errorf("sessions got %q, want %q", got, want)
+	}
+}
+
+// While a secret is awaited, an image (maybe a screenshot of it) is deleted
+// unseen, and the secret is still taken from the next text.
+func TestImageWhileSecretAwaitedIsNotShown(t *testing.T) {
+	f := newFakeAPI(t)
+	f.files = map[string][]byte{"pic": smallPNG(t)}
+	b, _, _ := testBot(t, f, 42)
+	ss := &fakeSessions{}
+	start(t, b, ss)
+	eventually(t, "polling", b.polling.Load)
+
+	b.Emit("telegram:42", agent.SecretRequest{ID: "live1", Name: "GH_TOKEN"})
+	eventually(t, "prompt", func() bool { return len(f.callsOf("sendMessage")) == 1 })
+	f.add(photoUpdate(1, 42, 42, "pic", "ghp_in_caption"), textUpdate(2, 42, 42, "ghp_value"))
+	eventually(t, "handled", func() bool { return lastOffset(f) == 3 })
+	eventually(t, "both deleted", func() bool { return len(f.callsOf("deleteMessage")) == 2 })
+	if want := []string{`telegram:42: secret live1 "ghp_value"`}; !slices.Equal(ss.got(), want) {
+		t.Errorf("sessions got %q, want %q", ss.got(), want)
+	}
+	if len(ss.images) != 0 || len(f.callsOf("getFile")) != 0 {
+		t.Errorf("image reached the session or was downloaded")
 	}
 }

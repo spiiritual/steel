@@ -234,6 +234,10 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(strin
 			}
 		}
 		if err != nil {
+			var re *responseError
+			if errors.As(err, &re) && re.code == http.StatusBadRequest && llm.HasImages(req.Messages) && llm.RejectsImage(re.body) {
+				return llm.Message{}, fmt.Errorf("%w: %w", llm.ErrImageRejected, err)
+			}
 			return llm.Message{}, c.explain(err)
 		}
 	}
@@ -519,7 +523,9 @@ type wireBlock struct {
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   string          `json:"content,omitempty"`
+	// Content is a tool result: a string, or blocks when it has images.
+	Content any          `json:"content,omitempty"`
+	Source  *imageSource `json:"source,omitempty"`
 	// Thinking is a pointer because a thinking block's text may be empty
 	// (display "omitted") but must still be sent.
 	Thinking  *string `json:"thinking,omitempty"`
@@ -527,6 +533,22 @@ type wireBlock struct {
 	Data      string  `json:"data,omitempty"`
 
 	CacheControl *cacheControl `json:"cache_control,omitempty"`
+}
+
+// imageSource is an image block's picture, inline.
+type imageSource struct {
+	Type      string `json:"type"` // "base64"
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"` // base64 in JSON
+}
+
+// imageBlocks are images as content blocks.
+func imageBlocks(images []llm.Image) []wireBlock {
+	var blocks []wireBlock
+	for _, im := range images {
+		blocks = append(blocks, wireBlock{Type: "image", Source: &imageSource{Type: "base64", MediaType: im.MediaType, Data: im.Data}})
+	}
+	return blocks
 }
 
 // cacheControl marks the end of a prompt prefix Anthropic should cache.
@@ -595,11 +617,14 @@ func (c *Client) params(req llm.Request, info modelInfo, version string, oauth b
 		case llm.RoleSystem:
 			continue
 		case llm.RoleUser:
-			text := m.Content
-			if text == "" {
-				text = "(empty message)" // Anthropic rejects a text block without text
+			blocks := imageBlocks(m.Images)
+			switch {
+			case m.Content != "":
+				blocks = append(blocks, wireBlock{Type: "text", Text: m.Content})
+			case len(blocks) == 0:
+				blocks = []wireBlock{{Type: "text", Text: "(empty message)"}} // Anthropic rejects a text block without text
 			}
-			addUser(wireBlock{Type: "text", Text: text})
+			addUser(blocks...)
 		case llm.RoleAssistant:
 			if wm, ok := assistantMessage(m); ok {
 				messages = append(messages, wm)
@@ -609,7 +634,11 @@ func (c *Client) params(req llm.Request, info modelInfo, version string, oauth b
 			if content == "" {
 				content = "(no output)"
 			}
-			addUser(wireBlock{Type: "tool_result", ToolUseID: m.ToolCallID, Content: content})
+			var result any = content
+			if len(m.Images) > 0 {
+				result = append([]wireBlock{{Type: "text", Text: content}}, imageBlocks(m.Images)...)
+			}
+			addUser(wireBlock{Type: "tool_result", ToolUseID: m.ToolCallID, Content: result})
 		}
 	}
 

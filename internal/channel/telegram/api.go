@@ -31,6 +31,11 @@ type (
 		From      *user   `json:"from"`
 		Chat      chatRef `json:"chat"`
 		Text      string  `json:"text"`
+		// A photo comes in several sizes, smallest first; Caption is the
+		// text sent with it or with a Document.
+		Photo    []photoSize `json:"photo"`
+		Document *document   `json:"document"`
+		Caption  string      `json:"caption"`
 		// MessageThreadID is the topic, when IsTopicMessage. Without
 		// IsTopicMessage it can name a reply thread, which isn't a topic.
 		MessageThreadID int64 `json:"message_thread_id"`
@@ -43,6 +48,18 @@ type (
 		ForumTopicEdited   json.RawMessage `json:"forum_topic_edited"`
 		ForumTopicClosed   json.RawMessage `json:"forum_topic_closed"`
 		ForumTopicReopened json.RawMessage `json:"forum_topic_reopened"`
+	}
+	photoSize struct {
+		FileID string `json:"file_id"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+	}
+	document struct {
+		FileID   string `json:"file_id"`
+		MimeType string `json:"mime_type"`
+	}
+	telegramFile struct {
+		FilePath string `json:"file_path"`
 	}
 	user struct {
 		ID       int64  `json:"id"`
@@ -208,8 +225,9 @@ func permanent(err error) bool {
 
 // client calls Bot API methods.
 type client struct {
-	base string // ends in "/bot<token>/"
-	http *http.Client
+	base  string // ends in "/bot<token>/"
+	files string // ends in "/file/bot<token>/"
+	http  *http.Client
 
 	// Retry backoff for transient failures; tests shorten it.
 	backoffMin, backoffMax time.Duration
@@ -220,6 +238,7 @@ type client struct {
 func newClient(apiURL, token string, hc *http.Client, logf func(string, ...any)) *client {
 	return &client{
 		base:       apiURL + "/bot" + token + "/",
+		files:      apiURL + "/file/bot" + token + "/",
 		http:       cmp.Or(hc, http.DefaultClient),
 		backoffMin: time.Second,
 		backoffMax: 30 * time.Second,
@@ -294,6 +313,44 @@ func (c *client) call(ctx context.Context, method string, params, out any, timeo
 		}
 	}
 	return nil
+}
+
+// maxDownload is the largest file the Bot API lets bots download.
+const maxDownload = 20 << 20
+
+// download fetches the file fileID names.
+// https://core.telegram.org/bots/api#getfile
+func (c *client) download(ctx context.Context, fileID string) ([]byte, error) {
+	var f telegramFile
+	if err := c.call(ctx, "getFile", map[string]string{"file_id": fileID}, &f, 30*time.Second); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.files+f.FilePath, nil)
+	if err != nil {
+		return nil, errors.New("download: invalid file path") // the URL holds the token
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("download: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download: %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
+	if err != nil {
+		return nil, fmt.Errorf("download: %w", err)
+	}
+	if len(data) > maxDownload {
+		return nil, errors.New("download: file over 20 MB")
+	}
+	return data, nil
 }
 
 // callRetry is call, retried until it succeeds, fails permanently, or ctx
